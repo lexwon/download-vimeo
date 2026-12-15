@@ -41,6 +41,10 @@ Examples:
 Notes:
   - This requests the matching media part from Plex, so the source file is
     saved without re-encoding.
+  - If a download is interrupted (network drop, timeout, Ctrl-C, ...), the
+    partially-downloaded file is kept as '<file>.part'. Re-run the same
+    command to resume from where it stopped (requires the server to support
+    HTTP Range requests, which Plex does).
   - Only download content you own or are licensed to save.
 EOF
 }
@@ -284,18 +288,72 @@ echo "  source: $source_file"
 echo "  mode: original file (no re-encode)"
 echo "Saving to: $destination"
 
-temporary_destination="$(mktemp "$output_dir/.download-plex.XXXXXX")"
-trap 'rm -f "$temporary_destination"' EXIT
+# Download into a stable ".part" file so that re-running the same command
+# resumes from where a previous (interrupted) attempt left off, via curl's
+# --continue-at (-C -), instead of re-downloading from scratch.
+partial_destination="${destination}.part"
 
-if ! curl --fail --location --progress-bar \
-  -H "X-Plex-Token: $token" \
-  "$download_url" \
-  --output "$temporary_destination"; then
-  echo "Download failed. If curl reported HTTP 403, the server owner must enable downloads for your account." >&2
-  exit 1
+file_size() {
+  # Portable file size in bytes (BSD/macOS `stat` or GNU/Linux `stat`).
+  local f="$1" sz
+  if sz=$(stat -f%z "$f" 2>/dev/null); then printf '%s\n' "$sz"; return; fi
+  if sz=$(stat -c%s "$f" 2>/dev/null); then printf '%s\n' "$sz"; return; fi
+  wc -c < "$f" 2>/dev/null | tr -d '[:space:]'
+}
+
+if [[ -f "$partial_destination" ]] && (( $(file_size "$partial_destination") > 0 )); then
+  echo "Resuming: already have $(file_size "$partial_destination") bytes of '$partial_destination'."
 fi
 
-mv -f "$temporary_destination" "$destination"
-trap - EXIT
+download_status=0
+curl --fail --location --progress-bar -C - \
+  -H "X-Plex-Token: $token" \
+  "$download_url" \
+  --output "$partial_destination" || download_status=$?
 
+# Server didn't honor the Range request (curl exit 33): resume isn't
+# possible, fall back to a plain full re-download.
+if (( download_status == 33 )); then
+  echo "Server doesn't support resuming (HTTP Range); restarting from scratch." >&2
+  rm -f "$partial_destination"
+  download_status=0
+  curl --fail --location --progress-bar \
+    -H "X-Plex-Token: $token" \
+    "$download_url" \
+    --output "$partial_destination" || download_status=$?
+fi
+
+if (( download_status != 0 )); then
+  case "$download_status" in
+    22) # HTTP 4xx/5xx (curl --fail), e.g. 401/403/404
+         # (also covers 416 "range not satisfiable" if the server-side file
+         # changed size since the previous attempt - deleting the partial
+         # means the next run re-downloads cleanly from scratch)
+      rm -f "$partial_destination"
+      echo "Download failed (curl exit 22, HTTP error)." >&2
+      echo "If curl reported HTTP 403, the server owner must enable downloads for your account." >&2
+      exit 1
+      ;;
+    23) # Local write error (most often the destination disk ran out of space,
+         # or a transient I/O error) - the bytes already written are still good
+         # and resumable, so keep the partial file rather than discarding it.
+      echo "Download failed: could not write to $partial_destination (curl exit 23)." >&2
+      echo "This is usually caused by running out of disk space (check with df -h)." >&2
+      echo "Free up some space, then re-run the same command to resume from where it stopped." >&2
+      saved=$(file_size "$partial_destination")
+      echo "Saved $saved bytes so far to: $partial_destination" >&2
+      exit 1
+      ;;
+    *)  # Network drop, timeout, connection reset, partial transfer, etc.
+        # Keep the partial file so the user can simply re-run this command
+        # to resume from where it stopped.
+      echo "Download interrupted (curl exit $download_status)." >&2
+      echo "Saved $(file_size "$partial_destination") bytes so far to: $partial_destination" >&2
+      echo "Re-run the same command to resume from where it stopped." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+mv -f "$partial_destination" "$destination"
 echo "Done: $destination"
